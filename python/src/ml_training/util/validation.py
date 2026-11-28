@@ -11,7 +11,12 @@ import numpy as np
 from sklearn.preprocessing import StandardScaler
 import torch
 from torch import nn
-from torch.utils.data import BatchSampler, DataLoader, SequentialSampler, default_collate
+from torch.utils.data import (
+    BatchSampler,
+    DataLoader,
+    SequentialSampler,
+    default_collate,
+)
 
 from .data_loader import PositionWindows
 
@@ -271,7 +276,9 @@ class _DisplacementAccumulator:
             ValueError: If no forecasts have been accumulated.
         """
         if self.forecast_count == 0:
-            raise ValueError("No validation examples are available for displacement metrics.")
+            raise ValueError(
+                "No validation examples are available for displacement metrics."
+            )
         horizontal = float(np.sqrt(self.horizontal_squared / self.position_count))
         vertical = float(np.sqrt(self.vertical_squared / self.position_count))
         return self.forecast_count, ForecastMetrics(

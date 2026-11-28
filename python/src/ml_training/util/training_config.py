@@ -7,15 +7,24 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from typing_extensions import Self
 import yaml
 
-
 ROOT_DIR = Path(__file__).resolve().parents[4]
 DEFAULT_CONFIG_PATH = ROOT_DIR / "config" / "train_lstm.yaml"
-DEFAULT_INPUT = ROOT_DIR / "out" / "ml" / "data" / "processed" / (
-    "adsb_trajectory_data_cleaned_strict_interpolated.csv"
+DEFAULT_INPUT = (
+    ROOT_DIR
+    / "out"
+    / "ml"
+    / "data"
+    / "processed"
+    / ("adsb_trajectory_data_cleaned_strict_interpolated.csv")
 )
 DEFAULT_OUTPUT = ROOT_DIR / "out" / "ml" / "models" / "aircraft_lstm.pt"
-DEFAULT_HELDOUT_INPUT = ROOT_DIR / "out" / "ml" / "data" / "processed" / (
-    "held_out_adsb_trajectory_data_cleaned.csv"
+DEFAULT_HELDOUT_INPUT = (
+    ROOT_DIR
+    / "out"
+    / "ml"
+    / "data"
+    / "processed"
+    / ("held_out_adsb_trajectory_data_cleaned.csv")
 )
 
 
@@ -37,7 +46,10 @@ class TrainingConfig(BaseModel):
     Relative paths are resolved from the project root. A ``None`` held-out
     path disables final held-out evaluation. The built-in window defaults are
     120 seconds of one-second history and a 120-second forecast at one-second
-    intervals.
+    intervals. Omitted column settings use their defaults. Configured feature
+    names must be nonempty and unique; position columns must be
+    ``[lat, lon, geoaltitude]`` in that order. The CSVs must contain all
+    configured columns.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, validate_default=True)
@@ -45,9 +57,7 @@ class TrainingConfig(BaseModel):
     input_path: Path = DEFAULT_INPUT
     output_path: Path = DEFAULT_OUTPUT
     heldout_path: Path | None = DEFAULT_HELDOUT_INPUT
-    feature_columns: list[str] = [
-        "lat", "lon", "geoaltitude", "velocity", "heading"
-    ]
+    feature_columns: list[str] = ["lat", "lon", "geoaltitude", "velocity", "heading"]
     position_columns: list[str] = ["lat", "lon", "geoaltitude"]
     history_seconds: int = Field(default=120, gt=0, strict=True)
     forecast_horizon_seconds: int = Field(default=120, gt=0, strict=True)
@@ -118,7 +128,9 @@ class TrainingConfig(BaseModel):
             ValueError: If the required names or their order differ.
         """
         if columns != ["lat", "lon", "geoaltitude"]:
-            raise ValueError("Must be [lat, lon, geoaltitude] for displacement metrics.")
+            raise ValueError(
+                "Must be [lat, lon, geoaltitude] for displacement metrics."
+            )
         return columns
 
     @model_validator(mode="after")
@@ -162,5 +174,7 @@ class TrainingConfig(BaseModel):
         with project_path(path).open(encoding="utf-8") as config_file:
             values = yaml.safe_load(config_file)
         if not isinstance(values, dict) or not all(isinstance(k, str) for k in values):
-            raise ValueError("The training YAML config must be a mapping with string keys.")
+            raise ValueError(
+                "The training YAML config must be a mapping with string keys."
+            )
         return cls.model_validate(values)

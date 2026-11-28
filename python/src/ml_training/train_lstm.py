@@ -304,8 +304,6 @@ def save_run_results(
     config: TrainingConfig,
     prepared_data: TrainingData,
     model: nn.Module,
-    loss_function: nn.Module,
-    optimizer: torch.optim.Optimizer,
     device: torch.device,
     run_started_at: datetime,
     run_started: float,
@@ -319,8 +317,6 @@ def save_run_results(
         config: Configuration used for the run.
         prepared_data: Prepared datasets and source flight paths.
         model: Trained model, restored to the selected epoch.
-        loss_function: Loss used for training and evaluation.
-        optimizer: Optimizer used during training.
         device: Device on which training ran.
         run_started_at: UTC wall-clock time when the run started.
         run_started: ``perf_counter`` value captured when the run started.
@@ -333,11 +329,7 @@ def save_run_results(
     """
     run_completed_at = datetime.now(timezone.utc)
     results = TrainingResults(
-        input_file=config.input_path.resolve(),
-        model_checkpoint=config.output_path.resolve(),
-        heldout_input_file=(
-            config.heldout_path.resolve() if config.heldout_path is not None else None
-        ),
+        config=config,
         heldout_examples=heldout_result.examples if heldout_result else None,
         heldout_forecast_count=(
             heldout_result.forecast_count if heldout_result else None
@@ -357,21 +349,8 @@ def save_run_results(
             torch.cuda.get_device_name(device) if device.type == "cuda" else None
         ),
         model_class=type(model).__name__,
-        epochs_requested=config.epochs,
         epochs_completed=len(epoch_history),
-        history_seconds=config.history_seconds,
-        forecast_seconds=config.forecast_horizon_seconds,
-        forecast_interval_seconds=config.forecast_interval_seconds,
-        feature_columns=tuple(config.feature_columns),
-        position_columns=tuple(config.position_columns),
-        hidden_size=config.hidden_size,
-        batch_size=config.batch_size,
-        learning_rate=config.learning_rate,
-        validation_fraction=config.validation_fraction,
-        random_seed=config.random_seed,
         forecast_mode=config.forecast_mode,
-        optimizer=type(optimizer).__name__,
-        loss_function=type(loss_function).__name__,
         training_flight_paths=int(
             prepared_data.training_data["flight_path_id"].nunique()
         ),
@@ -456,8 +435,6 @@ def train(config: TrainingConfig) -> None:
         config,
         prepared_data,
         model,
-        loss_function,
-        optimizer,
         device,
         run_started_at,
         run_started,
@@ -490,7 +467,9 @@ def main() -> None:
     try:
         config = TrainingConfig.from_yaml(config_path)
     except FileNotFoundError:
-        print(f"Warning: Training configuration not found: {config_path}", file=sys.stderr)
+        print(
+            f"Warning: Training configuration not found: {config_path}", file=sys.stderr
+        )
         if args.config is not None:
             raise
         print("Using built-in training defaults.", file=sys.stderr)

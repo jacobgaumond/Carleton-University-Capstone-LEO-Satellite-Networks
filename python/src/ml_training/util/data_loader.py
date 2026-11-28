@@ -174,7 +174,9 @@ class PositionWindows(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         """
         segment_start = 0
         for segment, segment_end in zip(self.segments, self.cumulative_window_counts):
-            for start in range(0, segment_end - segment_start, self.forecast_horizon_seconds):
+            for start in range(
+                0, segment_end - segment_start, self.forecast_horizon_seconds
+            ):
                 targets = segment["raw_positions"][
                     start + self.history_seconds + self.forecast_offsets
                 ]
@@ -280,8 +282,11 @@ def load_data(
 ) -> pd.DataFrame:
     """Read CSV rows containing usable model features and output positions.
 
-    Timestamps are parsed as UTC. Rows with an invalid timestamp, missing path
-    identifier, or missing requested feature/position value are dropped.
+    The CSV must contain ``time``, ``flight_path_id``, and every requested
+    feature and position column. Timestamps are parsed as UTC. Rows with an
+    invalid timestamp, missing path identifier, or missing requested
+    feature/position value are dropped without a warning. Dropped rows can
+    create gaps that prevent a continuous window from being constructed.
 
     Args:
         path: CSV file containing trajectory observations.
@@ -290,6 +295,10 @@ def load_data(
 
     Returns:
         A dataframe sorted by flight path and timestamp, with a reset index.
+
+    Raises:
+        ValueError: If any requested column is absent from the CSV.
+        OSError: If the CSV cannot be read.
     """
     # Read the union so columns used as inputs and prediction targets are present.
     model_columns = list(dict.fromkeys([*feature_columns, *position_columns]))
@@ -358,8 +367,10 @@ def create_data_loaders(config: TrainingConfig) -> TrainingData:
         path is supplied.
 
     Raises:
-        ValueError: If the input has too few flight paths, forecast timing is
-            invalid, or a requested split has no sufficiently long continuous run.
+        ValueError: If a required column is missing from either CSV, the input
+            has too few flight paths, forecast timing is invalid, or a requested
+            split has no sufficiently long continuous run.
+        OSError: If an input CSV cannot be read.
     """
     data = load_data(config.input_path, config.feature_columns, config.position_columns)
     training_data, validation_data = split_paths(

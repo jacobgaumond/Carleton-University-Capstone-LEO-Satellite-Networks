@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 
+from .training_config import TrainingConfig
 from .validation import ForecastMetrics
 
 OUTPUT_DIRECTORY = (
@@ -45,14 +46,13 @@ class EpochTrainingResult:
 class TrainingResults:
     """Configuration, environment, and measured outcomes for a training run.
 
-    ``best_epoch`` contains the complete per-epoch losses and displacement
-    metrics for the selected epoch. ``report_created_at_utc`` is populated
-    in the JSON report when it is saved.
+    ``config`` contains the validated settings used for the run, including
+    defaults. ``best_epoch`` contains the complete per-epoch losses and
+    displacement metrics for the selected epoch. ``report_created_at_utc``
+    is populated in the JSON report when it is saved.
     """
 
-    input_file: Path
-    model_checkpoint: Path
-    heldout_input_file: Path | None
+    config: TrainingConfig
     heldout_examples: int | None
     heldout_forecast_count: int | None
     heldout_loss_standardized: float | None
@@ -66,21 +66,8 @@ class TrainingResults:
     device: str
     device_name: str | None
     model_class: str
-    epochs_requested: int
     epochs_completed: int
-    history_seconds: int
-    forecast_seconds: int
-    forecast_interval_seconds: int
-    feature_columns: tuple[str, ...]
-    position_columns: tuple[str, ...]
-    hidden_size: int
-    batch_size: int
-    learning_rate: float
-    validation_fraction: float
-    random_seed: int
     forecast_mode: str
-    optimizer: str
-    loss_function: str
     training_flight_paths: int
     validation_flight_paths: int
     training_examples: int
@@ -95,7 +82,8 @@ def save_training_results(results: TrainingResults) -> Path:
 
     The timestamped filename keeps reports from multiple runs instead of
     overwriting earlier results. JSON fields follow the declaration order of
-    ``TrainingResults`` and its nested result dataclasses.
+    ``TrainingResults`` and its nested result dataclasses. Configuration paths
+    are serialized as resolved paths, and configuration floats are not rounded.
 
     Args:
         results: Typed configuration, environment, best-epoch results, and
@@ -113,12 +101,13 @@ def save_training_results(results: TrainingResults) -> Path:
     results_path.parent.mkdir(parents=True, exist_ok=True)
 
     report_data: dict[str, object] = {
-        key: _round_float_values(value) for key, value in asdict(results).items()
+        key: (
+            results.config.model_dump(mode="json")
+            if key == "config"
+            else _round_float_values(value)
+        )
+        for key, value in asdict(results).items()
     }
-    report_data["input_file"] = str(results.input_file)
-    report_data["model_checkpoint"] = str(results.model_checkpoint)
-    if results.heldout_input_file is not None:
-        report_data["heldout_input_file"] = str(results.heldout_input_file)
     report_data["report_created_at_utc"] = saved_at.isoformat()
     ordered_report = {item.name: report_data[item.name] for item in fields(results)}
     with results_path.open("w", encoding="utf-8") as results_file:
