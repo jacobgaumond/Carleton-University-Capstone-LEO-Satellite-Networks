@@ -156,7 +156,7 @@ def print_epoch_result(
     """
     metrics = result.displacement_metrics
     print(
-        f"\n\nEpoch {result.epoch}/{config.epochs}: "
+        f"\nEpoch {result.epoch}/{config.epochs}: "
         f"training standardized {loss_name}="
         f"{result.training_loss_standardized:.4f}, "
         f"direct {config.forecast_horizon_seconds}-second validation "
@@ -180,7 +180,7 @@ def print_epoch_result(
     )
     print(
         "  Selection score (mean of average horizontal and vertical "
-        f"RMSE): {metrics.selection_score_m:.1f} m"
+        f"RMSE): {metrics.selection_score_m:.1f} m\n\n"
     )
 
 
@@ -466,6 +466,7 @@ def main() -> None:
     config_path = args.config if args.config is not None else DEFAULT_CONFIG_PATH
     try:
         config = TrainingConfig.from_yaml(config_path)
+        print(f"Loaded training configuration from: {config_path}")
     except FileNotFoundError:
         print(
             f"Warning: Training configuration not found: {config_path}", file=sys.stderr
