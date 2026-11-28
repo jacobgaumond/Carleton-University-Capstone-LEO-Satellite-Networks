@@ -17,6 +17,8 @@ from sklearn.preprocessing import StandardScaler
 import torch
 from torch.utils.data import DataLoader, Dataset
 
+from .training_config import TrainingConfig
+
 
 class PositionWindows(Dataset[tuple[torch.Tensor, torch.Tensor]]):
     """Make feature-history to position-forecast examples from continuous runs.
@@ -43,11 +45,7 @@ class PositionWindows(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         data: pd.DataFrame,
         feature_scaler: StandardScaler,
         position_scaler: StandardScaler,
-        feature_columns: list[str],
-        position_columns: list[str],
-        history_seconds: int,
-        forecast_horizon_seconds: int,
-        forecast_interval_seconds: int,
+        config: TrainingConfig,
     ) -> None:
         """Create windows from the supplied path data.
 
@@ -56,15 +54,15 @@ class PositionWindows(Dataset[tuple[torch.Tensor, torch.Tensor]]):
                 ``flight_path_id``, and all requested feature and output columns.
             feature_scaler: Fitted scaler for model input features.
             position_scaler: Fitted scaler for predicted output positions.
-            feature_columns: Ordered columns supplied to the model as input.
-            position_columns: Ordered columns predicted by the model.
-            history_seconds: Number of one-second feature rows in each input.
-            forecast_horizon_seconds: Future duration covered by each target.
-            forecast_interval_seconds: Seconds between sampled target positions.
+            config: Validated feature and position columns and window timing.
 
         Raises:
-            ValueError: If no uninterrupted run can supply a full window.
+            ValueError: If forecast timing is invalid or no uninterrupted run
+                can supply a full window.
         """
+        history_seconds = config.history_seconds
+        forecast_horizon_seconds = config.forecast_horizon_seconds
+        forecast_interval_seconds = config.forecast_interval_seconds
         if forecast_horizon_seconds <= 0 or forecast_interval_seconds <= 0:
             raise ValueError("Forecast horizon and interval must be positive.")
         if forecast_horizon_seconds % forecast_interval_seconds != 0:
@@ -86,8 +84,8 @@ class PositionWindows(Dataset[tuple[torch.Tensor, torch.Tensor]]):
 
         for _, path in data.groupby("flight_path_id", sort=False):
             elapsed_seconds = path["time"].diff().dt.total_seconds().to_numpy()
-            features = path[feature_columns].to_numpy(dtype=np.float32)
-            positions = path[position_columns].to_numpy(dtype=np.float32)
+            features = path[config.feature_columns].to_numpy(dtype=np.float32)
+            positions = path[config.position_columns].to_numpy(dtype=np.float32)
             # The first diff is NaN, which also starts the first run; all later
             # non-one-second intervals mark a gap between continuous samples.
             breaks = np.flatnonzero(elapsed_seconds[1:] != 1.0) + 1
@@ -98,10 +96,7 @@ class PositionWindows(Dataset[tuple[torch.Tensor, torch.Tensor]]):
             ):
                 # The +1 counts the window whose last target is the run's last row.
                 count = (
-                    len(feature_run)
-                    - history_seconds
-                    - forecast_horizon_seconds
-                    + 1
+                    len(feature_run) - history_seconds - forecast_horizon_seconds + 1
                 )
                 if count <= 0:
                     continue
@@ -167,6 +162,25 @@ class PositionWindows(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         future = scaled_positions[future_start + self.forecast_offsets]
         return torch.from_numpy(history), torch.from_numpy(future)
 
+    def iter_validation_targets(self) -> Iterator[tuple[int, np.ndarray]]:
+        """Yield indices and raw targets for non-overlapping forecasts.
+
+        Forecast starts are spaced by the horizon within each continuous run.
+        Indices refer to the full sliding-window dataset.
+
+        Yields:
+            A global window index and unscaled position targets shaped
+            ``[forecast_steps, output_positions]``.
+        """
+        segment_start = 0
+        for segment, segment_end in zip(self.segments, self.cumulative_window_counts):
+            for start in range(0, segment_end - segment_start, self.forecast_horizon_seconds):
+                targets = segment["raw_positions"][
+                    start + self.history_seconds + self.forecast_offsets
+                ]
+                yield segment_start + start, targets
+            segment_start = segment_end
+
     def iter_validation_batches(
         self,
         batch_size: int,
@@ -228,8 +242,9 @@ class PositionWindows(Dataset[tuple[torch.Tensor, torch.Tensor]]):
 class TrainingData:
     """Prepared data and loaders shared by training and validation.
 
-    The dataframes contain path-disjoint splits. Separate scalers are fitted
-    to training input features and output positions, then shared with validation.
+    Training and validation dataframes contain disjoint flight paths. Separate
+    scalers are fitted to training input features and output positions, then
+    shared with validation and optional held-out data.
 
     Attributes:
         training_data: Rows belonging to training flight paths.
@@ -326,35 +341,16 @@ def split_paths(
     )
 
 
-def create_data_loaders(
-    path: Path,
-    heldout_path: Path | None,
-    feature_columns: list[str],
-    position_columns: list[str],
-    history_seconds: int,
-    forecast_horizon_seconds: int,
-    forecast_interval_seconds: int,
-    batch_size: int,
-    validation_fraction: float,
-    random_seed: int,
-) -> TrainingData:
-    """Load a CSV and prepare path-disjoint datasets and DataLoaders.
+def create_data_loaders(config: TrainingConfig) -> TrainingData:
+    """Prepare path-disjoint training and validation data and optional held-out data.
 
     Separate feature and position scalers are fitted only on training paths
     and then used for validation and held-out data. Training batches are
     shuffled; validation and held-out batches retain their dataset order.
 
     Args:
-        path: CSV file containing trajectory observations.
-        heldout_path: Optional CSV reserved for final testing after training.
-        feature_columns: Ordered columns supplied to the model as input.
-        position_columns: Ordered columns predicted by the model.
-        history_seconds: Number of observed seconds in each input window.
-        forecast_horizon_seconds: Future duration covered by each target.
-        forecast_interval_seconds: Seconds between sampled target positions.
-        batch_size: Number of windows per DataLoader batch.
-        validation_fraction: Fraction of distinct flight paths held out.
-        random_seed: Seed used for the path-level train/validation split.
+        config: Validated paths, column names, window settings, batch size,
+            validation fraction, and random seed.
 
     Returns:
         A ``TrainingData`` object containing the split frames, fitted scalers,
@@ -362,60 +358,54 @@ def create_data_loaders(
         path is supplied.
 
     Raises:
-        ValueError: If the input has too few flight paths or either split has
-            no continuous run long enough to make a complete window.
+        ValueError: If the input has too few flight paths, forecast timing is
+            invalid, or a requested split has no sufficiently long continuous run.
     """
-    data = load_data(path, feature_columns, position_columns)
-    training_data, validation_data = split_paths(data, validation_fraction, random_seed)
+    data = load_data(config.input_path, config.feature_columns, config.position_columns)
+    training_data, validation_data = split_paths(
+        data, config.validation_fraction, config.random_seed
+    )
     # Fit only on training paths so validation and test data cannot leak into
     # the normalization statistics.
     feature_scaler = StandardScaler().fit(
-        training_data[feature_columns].to_numpy(dtype=np.float32)
+        training_data[config.feature_columns].to_numpy(dtype=np.float32)
     )
     position_scaler = StandardScaler().fit(
-        training_data[position_columns].to_numpy(dtype=np.float32)
+        training_data[config.position_columns].to_numpy(dtype=np.float32)
     )
     training_set = PositionWindows(
         training_data,
         feature_scaler,
         position_scaler,
-        feature_columns,
-        position_columns,
-        history_seconds,
-        forecast_horizon_seconds,
-        forecast_interval_seconds,
+        config,
     )
     validation_set = PositionWindows(
         validation_data,
         feature_scaler,
         position_scaler,
-        feature_columns,
-        position_columns,
-        history_seconds,
-        forecast_horizon_seconds,
-        forecast_interval_seconds,
+        config,
     )
     heldout_data = None
     heldout_set = None
     heldout_loader = None
-    if heldout_path is not None:
-        heldout_data = load_data(heldout_path, feature_columns, position_columns)
+    if config.heldout_path is not None:
+        heldout_data = load_data(
+            config.heldout_path, config.feature_columns, config.position_columns
+        )
         # Reuse training scalers; never fit them on held-out test values.
         heldout_set = PositionWindows(
             heldout_data,
             feature_scaler,
             position_scaler,
-            feature_columns,
-            position_columns,
-            history_seconds,
-            forecast_horizon_seconds,
-            forecast_interval_seconds,
+            config,
         )
-        heldout_loader = DataLoader(heldout_set, batch_size=batch_size)
+        heldout_loader = DataLoader(heldout_set, batch_size=config.batch_size)
 
     # Shuffle training windows for updates; keep validation deterministic.
-    training_loader = DataLoader(training_set, batch_size=batch_size, shuffle=True)
-    validation_loader = DataLoader(validation_set, batch_size=batch_size)
+    training_loader = DataLoader(
+        training_set, batch_size=config.batch_size, shuffle=True
+    )
+    validation_loader = DataLoader(validation_set, batch_size=config.batch_size)
 
     return TrainingData(
         training_data=training_data,

@@ -11,7 +11,7 @@ import numpy as np
 from sklearn.preprocessing import StandardScaler
 import torch
 from torch import nn
-from torch.utils.data import DataLoader
+from torch.utils.data import BatchSampler, DataLoader, SequentialSampler, default_collate
 
 from .data_loader import PositionWindows
 
@@ -31,6 +31,98 @@ class ForecastMetrics:
     final_east_rmse_m: float
     final_north_rmse_m: float
     selection_score_m: float
+
+
+@dataclass(frozen=True)
+class EvaluationResult:
+    """Loss and displacement measurements for an evaluated dataset.
+
+    Attributes:
+        examples: Number of overlapping windows used for standardized loss.
+        forecast_count: Number of non-overlapping forecasts used for displacement.
+        loss: Mean standardized loss across all evaluated windows.
+        displacement_metrics: Horizon-wide and final-step errors in meters.
+    """
+
+    examples: int
+    forecast_count: int
+    loss: float
+    displacement_metrics: ForecastMetrics
+
+
+def evaluate_forecasts(
+    model: nn.Module,
+    loader: DataLoader,
+    dataset: PositionWindows,
+    loss_function: nn.Module,
+    device: torch.device,
+    position_scaler: StandardScaler,
+    position_columns: list[str],
+) -> EvaluationResult:
+    """Evaluate loss on all windows and displacement on non-overlapping targets.
+
+    A single model inference pass is used for both measurements. Loss includes
+    every sliding window; displacement uses forecasts spaced by the horizon
+    within each continuous run.
+
+    Args:
+        model: Model that predicts standardized positions.
+        loader: Sequential, complete loader for ``dataset`` with default collation.
+        dataset: Window dataset providing histories and raw position targets.
+        loss_function: Loss computed on standardized predictions and targets.
+        device: Device on which to run model inference.
+        position_scaler: Fitted scaler for converting predictions to original units.
+        position_columns: Output columns in latitude, longitude, altitude order.
+
+    Returns:
+        Example and forecast counts, mean standardized loss, and displacement
+        metrics in meters.
+
+    Raises:
+        ValueError: If the loader is not sequential and complete, does not
+            yield the expected examples, or has no displacement forecasts.
+    """
+    if (
+        loader.dataset is not dataset
+        or type(loader.batch_sampler) is not BatchSampler
+        or type(loader.batch_sampler.sampler) is not SequentialSampler
+        or loader.batch_sampler.sampler.data_source is not dataset
+        or loader.batch_sampler.drop_last
+        or loader.collate_fn is not default_collate
+    ):
+        raise ValueError("Evaluation requires a sequential, complete dataset loader.")
+
+    validation_targets = iter(dataset.iter_validation_targets())
+    next_target = next(validation_targets, None)
+    displacement = _DisplacementAccumulator()
+    examples = 0
+    total_loss = 0.0
+    model.eval()
+    with torch.no_grad():
+        for histories, targets in loader:
+            histories, targets = histories.to(device), targets.to(device)
+            predictions = model(histories)
+            batch_count = len(histories)
+            total_loss += loss_function(predictions, targets).item() * batch_count
+            batch_end = examples + batch_count
+            selected: list[int] = []
+            raw_targets: list[np.ndarray] = []
+            while next_target is not None and next_target[0] < batch_end:
+                selected.append(next_target[0] - examples)
+                raw_targets.append(next_target[1])
+                next_target = next(validation_targets, None)
+            if selected:
+                scaled_predictions = predictions[selected].cpu().numpy()
+                predicted_positions = position_scaler.inverse_transform(
+                    scaled_predictions.reshape(-1, len(position_columns))
+                ).reshape(len(selected), dataset.forecast_steps, len(position_columns))
+                displacement.update(predicted_positions, np.stack(raw_targets))
+            examples = batch_end
+
+    if examples != len(dataset) or next_target is not None:
+        raise ValueError("Evaluation loader did not produce all expected examples.")
+    forecast_count, metrics = displacement.result()
+    return EvaluationResult(examples, forecast_count, total_loss / examples, metrics)
 
 
 def evaluate_validation_loss(
@@ -55,6 +147,9 @@ def evaluate_validation_loss(
 
     Returns:
         Mean loss per validation example.
+
+    Raises:
+        ZeroDivisionError: If ``validation_size`` is zero.
     """
     model.eval()  # Set the model to evaluation mode, which affects layers like dropout and batch normalization.
     validation_loss = 0.0
@@ -130,6 +225,76 @@ def calculate_displacement_errors(
     return east_error, north_error, vertical_error
 
 
+@dataclass
+class _DisplacementAccumulator:
+    """Accumulate squared position errors for horizon-wide and final-step RMSE."""
+
+    forecast_count: int = 0
+    position_count: int = 0
+    east_squared: float = 0.0
+    north_squared: float = 0.0
+    vertical_squared: float = 0.0
+    horizontal_squared: float = 0.0
+    final_east_squared: float = 0.0
+    final_north_squared: float = 0.0
+    final_vertical_squared: float = 0.0
+    final_horizontal_squared: float = 0.0
+
+    def update(self, predicted: np.ndarray, actual: np.ndarray) -> None:
+        """Accumulate errors from a batch of forecasts.
+
+        Args:
+            predicted: Predicted positions shaped ``[forecasts, steps, 3]``.
+            actual: Matching observed positions in the same shape. Coordinates
+                are latitude and longitude in degrees and altitude in meters.
+        """
+        east, north, vertical = calculate_displacement_errors(predicted, actual)
+        horizontal_squared = np.square(east) + np.square(north)
+        self.east_squared += np.square(east).sum()
+        self.north_squared += np.square(north).sum()
+        self.vertical_squared += np.square(vertical).sum()
+        self.horizontal_squared += horizontal_squared.sum()
+        self.final_east_squared += np.square(east[:, -1]).sum()
+        self.final_north_squared += np.square(north[:, -1]).sum()
+        self.final_vertical_squared += np.square(vertical[:, -1]).sum()
+        self.final_horizontal_squared += horizontal_squared[:, -1].sum()
+        self.forecast_count += len(predicted)
+        self.position_count += east.size
+
+    def result(self) -> tuple[int, ForecastMetrics]:
+        """Calculate metrics from the accumulated forecast errors.
+
+        Returns:
+            The number of forecasts and their displacement metrics in meters.
+
+        Raises:
+            ValueError: If no forecasts have been accumulated.
+        """
+        if self.forecast_count == 0:
+            raise ValueError("No validation examples are available for displacement metrics.")
+        horizontal = float(np.sqrt(self.horizontal_squared / self.position_count))
+        vertical = float(np.sqrt(self.vertical_squared / self.position_count))
+        return self.forecast_count, ForecastMetrics(
+            mean_horizontal_rmse_m=horizontal,
+            mean_vertical_rmse_m=vertical,
+            mean_east_rmse_m=float(np.sqrt(self.east_squared / self.position_count)),
+            mean_north_rmse_m=float(np.sqrt(self.north_squared / self.position_count)),
+            final_horizontal_rmse_m=float(
+                np.sqrt(self.final_horizontal_squared / self.forecast_count)
+            ),
+            final_vertical_rmse_m=float(
+                np.sqrt(self.final_vertical_squared / self.forecast_count)
+            ),
+            final_east_rmse_m=float(
+                np.sqrt(self.final_east_squared / self.forecast_count)
+            ),
+            final_north_rmse_m=float(
+                np.sqrt(self.final_north_squared / self.forecast_count)
+            ),
+            selection_score_m=(horizontal + vertical) / 2,
+        )
+
+
 def validate_displacement(
     model: nn.Module,
     validation_set: PositionWindows,
@@ -163,19 +328,10 @@ def validate_displacement(
         horizontal and vertical RMSE).
 
     Raises:
-        ValueError: If no validation run is long enough for the requested
-            history and forecast durations.
+        ValueError: If the batch size is not positive or no forecasts are
+            available for displacement metrics.
     """
-    forecast_count = 0
-    east_squared_error = 0.0
-    north_squared_error = 0.0
-    vertical_squared_error = 0.0
-    horizontal_squared_error = 0.0
-    final_east_squared_error = 0.0
-    final_north_squared_error = 0.0
-    final_vertical_squared_error = 0.0
-    final_horizontal_squared_error = 0.0
-    forecast_position_count = 0
+    displacement = _DisplacementAccumulator()
 
     model.eval()  # Set the model to evaluation mode
     with torch.no_grad():  # Disable gradient computation for efficiency since we are only evaluating the model.
@@ -186,9 +342,6 @@ def validate_displacement(
         ) in validation_set.iter_validation_batches(batch_size):
             batch_count = len(scaled_histories)
             history = torch.tensor(scaled_histories, dtype=torch.float32, device=device)
-            # Run the model to get standardized predictions. Moving them to CPU
-            # allows conversion to NumPy for inverse scaling.
-            # Inverse scaling turns the standardized predictions back to the original scale.
             scaled_predictions_array = model(history).cpu().numpy()
             predicted_positions = position_scaler.inverse_transform(
                 scaled_predictions_array.reshape(-1, len(position_columns))
@@ -198,49 +351,6 @@ def validate_displacement(
                 len(position_columns),
             )
 
-            # Compare predictions and actual positions in meters.
-            east_error, north_error, vertical_error = calculate_displacement_errors(
-                predicted_positions, actual_positions
-            )
-            # Combine east and north squared errors for horizontal RMSE.
-            horizontal_error_squared = np.square(east_error) + np.square(north_error)
-            # Accumulate squared errors to calculate horizon-wide RMSE.
-            east_squared_error += np.square(east_error).sum()
-            north_squared_error += np.square(north_error).sum()
-            vertical_squared_error += np.square(vertical_error).sum()
-            horizontal_squared_error += horizontal_error_squared.sum()
-            # Track final-step errors separately for the endpoint RMSE.
-            final_east_squared_error += np.square(east_error[:, -1]).sum()
-            final_north_squared_error += np.square(north_error[:, -1]).sum()
-            final_vertical_squared_error += np.square(vertical_error[:, -1]).sum()
-            final_horizontal_squared_error += horizontal_error_squared[:, -1].sum()
-            # Mean metrics cover every forecast position; final metrics one each.
-            forecast_count += batch_count
-            forecast_position_count += east_error.size
+            displacement.update(predicted_positions, actual_positions)
 
-    if forecast_count == 0:
-        raise ValueError(
-            "No validation examples are available for displacement metrics."
-        )
-
-    mean_horizontal_rmse = float(
-        np.sqrt(horizontal_squared_error / forecast_position_count)
-    )
-    mean_vertical_rmse = float(
-        np.sqrt(vertical_squared_error / forecast_position_count)
-    )
-    return forecast_count, ForecastMetrics(
-        mean_horizontal_rmse_m=mean_horizontal_rmse,
-        mean_vertical_rmse_m=mean_vertical_rmse,
-        mean_east_rmse_m=float(np.sqrt(east_squared_error / forecast_position_count)),
-        mean_north_rmse_m=float(np.sqrt(north_squared_error / forecast_position_count)),
-        final_horizontal_rmse_m=float(
-            np.sqrt(final_horizontal_squared_error / forecast_count)
-        ),
-        final_vertical_rmse_m=float(
-            np.sqrt(final_vertical_squared_error / forecast_count)
-        ),
-        final_east_rmse_m=float(np.sqrt(final_east_squared_error / forecast_count)),
-        final_north_rmse_m=float(np.sqrt(final_north_squared_error / forecast_count)),
-        selection_score_m=(mean_horizontal_rmse + mean_vertical_rmse) / 2,
-    )
+    return displacement.result()

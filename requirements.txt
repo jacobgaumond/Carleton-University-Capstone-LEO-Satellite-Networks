@@ -11,6 +11,7 @@ matplotlib==3.11.2
 
 # Configuration files
 PyYAML==6.0.3
+pydantic==2.12.5
 
 # GPU-enabled PyTorch: CUDA 13.2 wheel used by the current NVIDIA setup
 --extra-index-url https://download.pytorch.org/whl/cu132

@@ -1,14 +1,88 @@
-"""Load checkpoints and forecast directly from recent trajectory positions.
+"""Save and load checkpoints and forecast from recent trajectory positions.
 
-The model architecture is defined in ``train_lstm`` and is supplied to the
-checkpoint loader as an initialized PyTorch module.
+The model architecture is defined in ``ml_training.util.model`` and is supplied
+to the checkpoint loader as an initialized PyTorch module.
 """
 
+from __future__ import annotations
+
+from dataclasses import asdict
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
 from torch import nn
+
+if TYPE_CHECKING:
+    from sklearn.preprocessing import StandardScaler
+
+    from .util.save_training_results import EpochTrainingResult
+    from .util.training_config import TrainingConfig
+
+
+def save_best_model(
+    model: nn.Module,
+    best_model_state: dict[str, torch.Tensor],
+    feature_scaler: StandardScaler,
+    position_scaler: StandardScaler,
+    best_epoch: EpochTrainingResult,
+    config: TrainingConfig,
+) -> None:
+    """Restore and save the best checkpoint with its scaling metadata.
+
+    Args:
+        model: Model to restore to the selected weights in place.
+        best_model_state: Selected model parameters, stored on the CPU.
+        feature_scaler: Fitted input-feature scaler.
+        position_scaler: Fitted output-position scaler.
+        best_epoch: Results for the validation-selected epoch.
+        config: Configuration containing the output path and model settings.
+
+    Raises:
+        RuntimeError: If the required scaler statistics are unavailable.
+        OSError: If the checkpoint directory or file cannot be written.
+    """
+    if (
+        feature_scaler.mean_ is None
+        or feature_scaler.scale_ is None
+        or position_scaler.mean_ is None
+        or position_scaler.scale_ is None
+    ):
+        raise RuntimeError("Training scalers are not fitted.")
+
+    model.load_state_dict(best_model_state)
+    config.output_path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "model_state_dict": best_model_state,
+            "feature_mean": feature_scaler.mean_.tolist(),
+            "feature_scale": feature_scaler.scale_.tolist(),
+            "position_mean": position_scaler.mean_.tolist(),
+            "position_scale": position_scaler.scale_.tolist(),
+            "feature_columns": config.feature_columns,
+            "position_columns": config.position_columns,
+            "history_seconds": config.history_seconds,
+            "hidden_size": config.hidden_size,
+            "best_epoch": best_epoch.epoch,
+            "best_validation_score_m": (
+                best_epoch.displacement_metrics.selection_score_m
+            ),
+            "best_validation_metrics": asdict(best_epoch.displacement_metrics),
+            "forecast_horizon_seconds": config.forecast_horizon_seconds,
+            "forecast_interval_seconds": config.forecast_interval_seconds,
+            "forecast_steps": (
+                config.forecast_horizon_seconds // config.forecast_interval_seconds
+            ),
+            "forecast_mode": config.forecast_mode,
+        },
+        config.output_path,
+    )
+    print(
+        f"Saved best model to {config.output_path} "
+        f"(epoch {best_epoch.epoch}, "
+        f"score={best_epoch.displacement_metrics.selection_score_m:.1f} m)"
+    )
 
 
 def load_model(
@@ -30,6 +104,11 @@ def load_model(
     Raises:
         ValueError: If the checkpoint's forecast mode does not match the
             requested mode or required scaling values are missing.
+
+    Notes:
+        New checkpoints include ``history_seconds`` and ``hidden_size`` in
+        addition to feature, position, and forecast metadata. Older checkpoints
+        without these fields remain compatible.
     """
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     if checkpoint.get("forecast_mode") != forecast_mode:
@@ -95,7 +174,7 @@ def forecast(
         configured forecast interval; timestamps are not included.
 
     Raises:
-        ValueError: If ``recent_features`` does not have the required shape.
+        ValueError: If the input or the model output has an unexpected shape.
     """
     if recent_features.shape != (history_seconds, len(feature_columns)):
         raise ValueError(

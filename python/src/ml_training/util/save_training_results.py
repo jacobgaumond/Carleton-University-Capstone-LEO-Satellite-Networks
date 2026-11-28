@@ -1,6 +1,6 @@
 """Represent and save training-run results as timestamped JSON."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -13,7 +13,14 @@ OUTPUT_DIRECTORY = (
 
 
 def _round_float_values(value: object) -> object:
-    """Round report floats to four decimal places, preserving other values."""
+    """Recursively round report floats to four decimal places.
+
+    Args:
+        value: Report value, optionally containing dictionaries, lists, or tuples.
+
+    Returns:
+        The value with nested floats rounded; tuples are converted to lists.
+    """
     if isinstance(value, float):
         return round(value, 4)
     if isinstance(value, dict):
@@ -28,8 +35,8 @@ class EpochTrainingResult:
     """Losses and actual-distance metrics collected for one epoch."""
 
     epoch: int
-    training_mse: float
-    validation_mse_standardized: float
+    training_loss_standardized: float
+    validation_loss_standardized: float
     validation_forecast_count: int
     displacement_metrics: ForecastMetrics
 
@@ -39,7 +46,8 @@ class TrainingResults:
     """Configuration, environment, and measured outcomes for a training run.
 
     ``best_epoch`` contains the complete per-epoch losses and displacement
-    metrics for the selected epoch.
+    metrics for the selected epoch. ``report_created_at_utc`` is populated
+    in the JSON report when it is saved.
     """
 
     input_file: Path
@@ -47,7 +55,7 @@ class TrainingResults:
     heldout_input_file: Path | None
     heldout_examples: int | None
     heldout_forecast_count: int | None
-    heldout_mse_standardized: float | None
+    heldout_loss_standardized: float | None
     heldout_displacement_metrics: ForecastMetrics | None
     started_at_utc: str
     completed_at_utc: str
@@ -79,13 +87,15 @@ class TrainingResults:
     validation_examples: int
     best_epoch: EpochTrainingResult
     epoch_history: tuple[EpochTrainingResult, ...]
+    report_created_at_utc: str | None = field(default=None, init=False)
 
 
 def save_training_results(results: TrainingResults) -> Path:
     """Write all run results to ``training_results_<UTC timestamp>.json``.
 
     The timestamped filename keeps reports from multiple runs instead of
-    overwriting earlier results.
+    overwriting earlier results. JSON fields follow the declaration order of
+    ``TrainingResults`` and its nested result dataclasses.
 
     Args:
         results: Typed configuration, environment, best-epoch results, and
@@ -110,7 +120,8 @@ def save_training_results(results: TrainingResults) -> Path:
     if results.heldout_input_file is not None:
         report_data["heldout_input_file"] = str(results.heldout_input_file)
     report_data["report_created_at_utc"] = saved_at.isoformat()
+    ordered_report = {item.name: report_data[item.name] for item in fields(results)}
     with results_path.open("w", encoding="utf-8") as results_file:
-        json.dump(report_data, results_file, indent=2)
+        json.dump(ordered_report, results_file, indent=2)
         results_file.write("\n")
     return results_path
