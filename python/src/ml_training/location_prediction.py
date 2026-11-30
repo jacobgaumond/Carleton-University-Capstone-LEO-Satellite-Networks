@@ -97,7 +97,8 @@ def createTrainValTestDataLoaders(flight_paths: list[torch.Tensor],
                                   train_val_test_split: tuple[int, int, int] = (70, 15, 15),
                                   batch_size: int = BATCH_SIZE,
                                   num_workers: int = NUM_WORKERS,
-                                  ds_window_size: int = None, # Avoid changing; None defaults to AdsBDataset's default
+                                  ds_window_size: int = None,   # Avoid changing; None defaults to AdsBDataset's default
+                                  ds_horizon: int = None,       # Avoid changing; None defaults to AdsBDataset's default
                                   ) -> dict[str, AdsBDataset]:
     """
     Takes:
@@ -118,15 +119,11 @@ def createTrainValTestDataLoaders(flight_paths: list[torch.Tensor],
     num_train_paths = len(flight_paths) * train_val_test_split[SPLIT_TRAIN_INDEX] // 100
     num_val_paths   = len(flight_paths) * train_val_test_split[SPLIT_VAL_INDEX]   // 100
 
+    ds_kwargs = {k: v for k, v in {"window_size": ds_window_size, "horizon": ds_horizon}.items() if v is not None}
     datasets = {"train": None, "val": None, "test": None}
-    if ds_window_size is None:
-        datasets["train"]   = AdsBDataset(flight_paths[: num_train_paths])
-        datasets["val"]     = AdsBDataset(flight_paths[num_train_paths : num_train_paths + num_val_paths])
-        datasets["test"]    = AdsBDataset(flight_paths[num_train_paths + num_val_paths :])
-    else:
-        datasets["train"]   = AdsBDataset(flight_paths[: num_train_paths]                                   , ds_window_size)
-        datasets["val"]     = AdsBDataset(flight_paths[num_train_paths : num_train_paths + num_val_paths]   , ds_window_size)
-        datasets["test"]    = AdsBDataset(flight_paths[num_train_paths + num_val_paths :]                   , ds_window_size)
+    datasets["train"]   = AdsBDataset(flight_paths[: num_train_paths]                                   , **ds_kwargs)
+    datasets["val"]     = AdsBDataset(flight_paths[num_train_paths : num_train_paths + num_val_paths]   , **ds_kwargs)
+    datasets["test"]    = AdsBDataset(flight_paths[num_train_paths + num_val_paths :]                   , **ds_kwargs)
 
     for key, ds in datasets.items():
         if len(ds) < 1:
