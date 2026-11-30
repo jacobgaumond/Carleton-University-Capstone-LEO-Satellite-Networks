@@ -14,6 +14,11 @@ import numpy as np
 import torch
 from torch import nn
 
+if __package__:
+    from .util.scaling import scale_values, scaler_parameters, unscale_values
+else:
+    from util.scaling import scale_values, scaler_parameters, unscale_values
+
 if TYPE_CHECKING:
     from sklearn.preprocessing import StandardScaler
 
@@ -43,23 +48,18 @@ def save_best_model(
         RuntimeError: If the required scaler statistics are unavailable.
         OSError: If the checkpoint directory or file cannot be written.
     """
-    if (
-        feature_scaler.mean_ is None
-        or feature_scaler.scale_ is None
-        or position_scaler.mean_ is None
-        or position_scaler.scale_ is None
-    ):
-        raise RuntimeError("Training scalers are not fitted.")
+    feature_mean, feature_scale = scaler_parameters(feature_scaler)
+    position_mean, position_scale = scaler_parameters(position_scaler)
 
     model.load_state_dict(best_model_state)
     config.output_path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
         {
             "model_state_dict": best_model_state,
-            "feature_mean": feature_scaler.mean_.tolist(),
-            "feature_scale": feature_scaler.scale_.tolist(),
-            "position_mean": position_scaler.mean_.tolist(),
-            "position_scale": position_scaler.scale_.tolist(),
+            "feature_mean": feature_mean.tolist(),
+            "feature_scale": feature_scale.tolist(),
+            "position_mean": position_mean.tolist(),
+            "position_scale": position_scale.tolist(),
             "feature_columns": config.feature_columns,
             "position_columns": config.position_columns,
             "history_seconds": config.history_seconds,
@@ -185,7 +185,7 @@ def forecast(
     device = next(model.parameters()).device
     # Match the feature normalization used during training.
     history = torch.tensor(
-        (recent_features - feature_mean) / feature_scale,
+        scale_values(recent_features, feature_mean, feature_scale),
         dtype=torch.float32,
         device=device,
     )
@@ -200,4 +200,4 @@ def forecast(
             "Model output does not match the configured position columns "
             f"{position_columns}."
         )
-    return scaled_predictions * position_scale + position_mean
+    return unscale_values(scaled_predictions, position_mean, position_scale)

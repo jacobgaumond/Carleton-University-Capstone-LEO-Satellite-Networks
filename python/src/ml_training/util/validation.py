@@ -19,6 +19,7 @@ from torch.utils.data import (
 )
 
 from .data_loader import PositionWindows
+from .scaling import scaler_parameters, unscale_values
 
 EARTH_RADIUS_METERS = 6_371_000
 
@@ -43,13 +44,11 @@ class EvaluationResult:
     """Loss and displacement measurements for an evaluated dataset.
 
     Attributes:
-        examples: Number of overlapping windows used for standardized loss.
-        forecast_count: Number of non-overlapping forecasts used for displacement.
-        loss: Mean standardized loss across all evaluated windows.
+        forecast_count: Number of forecasts used for both loss and displacement.
+        loss: Mean standardized loss across those forecasts.
         displacement_metrics: Horizon-wide and final-step errors in meters.
     """
 
-    examples: int
     forecast_count: int
     loss: float
     displacement_metrics: ForecastMetrics
@@ -62,113 +61,62 @@ def evaluate_forecasts(
     loss_function: nn.Module,
     device: torch.device,
     position_scaler: StandardScaler,
-    position_columns: list[str],
 ) -> EvaluationResult:
-    """Evaluate loss on all windows and displacement on non-overlapping targets.
+    """Evaluate loss and displacement on the same non-overlapping targets.
 
-    A single model inference pass is used for both measurements. Loss includes
-    every sliding window; displacement uses forecasts spaced by the horizon
-    within each continuous run.
+    Forecast starts are spaced by the horizon within each continuous run.
+    Input histories may overlap. Both measurements use one inference pass.
 
     Args:
         model: Model that predicts standardized positions.
         loader: Sequential, complete loader for ``dataset`` with default collation.
-        dataset: Window dataset providing histories and raw position targets.
+        dataset: Non-overlapping target windows with raw position targets.
         loss_function: Loss computed on standardized predictions and targets.
         device: Device on which to run model inference.
         position_scaler: Fitted scaler for converting predictions to original units.
-        position_columns: Output columns in latitude, longitude, altitude order.
 
     Returns:
-        Example and forecast counts, mean standardized loss, and displacement
-        metrics in meters.
+        Forecast count, mean standardized loss, and displacement metrics in meters.
 
     Raises:
-        ValueError: If the loader is not sequential and complete, does not
-            yield the expected examples, or has no displacement forecasts.
+        ValueError: If targets overlap, the loader is not sequential and
+            complete, or it does not yield the expected windows.
     """
     if (
-        loader.dataset is not dataset
+        dataset.allow_overlap
+        or loader.dataset is not dataset
         or type(loader.batch_sampler) is not BatchSampler
         or type(loader.batch_sampler.sampler) is not SequentialSampler
         or loader.batch_sampler.sampler.data_source is not dataset
         or loader.batch_sampler.drop_last
         or loader.collate_fn is not default_collate
     ):
-        raise ValueError("Evaluation requires a sequential, complete dataset loader.")
+        raise ValueError(
+            "Evaluation requires non-overlapping targets and a sequential, "
+            "complete dataset loader."
+        )
 
-    validation_targets = iter(dataset.iter_validation_targets())
-    next_target = next(validation_targets, None)
+    position_mean, position_scale = scaler_parameters(position_scaler)
     displacement = _DisplacementAccumulator()
-    examples = 0
+    forecast_count = 0
     total_loss = 0.0
     model.eval()
     with torch.no_grad():
-        for histories, targets in loader:
+        for histories, targets, raw_targets in loader:
             histories, targets = histories.to(device), targets.to(device)
             predictions = model(histories)
             batch_count = len(histories)
             total_loss += loss_function(predictions, targets).item() * batch_count
-            batch_end = examples + batch_count
-            selected: list[int] = []
-            raw_targets: list[np.ndarray] = []
-            while next_target is not None and next_target[0] < batch_end:
-                selected.append(next_target[0] - examples)
-                raw_targets.append(next_target[1])
-                next_target = next(validation_targets, None)
-            if selected:
-                scaled_predictions = predictions[selected].cpu().numpy()
-                predicted_positions = position_scaler.inverse_transform(
-                    scaled_predictions.reshape(-1, len(position_columns))
-                ).reshape(len(selected), dataset.forecast_steps, len(position_columns))
-                displacement.update(predicted_positions, np.stack(raw_targets))
-            examples = batch_end
-
-    if examples != len(dataset) or next_target is not None:
-        raise ValueError("Evaluation loader did not produce all expected examples.")
-    forecast_count, metrics = displacement.result()
-    return EvaluationResult(examples, forecast_count, total_loss / examples, metrics)
-
-
-def evaluate_validation_loss(
-    model: nn.Module,
-    validation_loader: DataLoader,
-    loss_function: nn.Module,
-    device: torch.device,
-    validation_size: int,
-) -> float:
-    """Calculate the average loss over validation batches.
-
-    The model is put in evaluation mode and gradients are disabled. Batch
-    losses are weighted by batch size before the total is divided by the
-    number of validation examples.
-
-    Args:
-        model: Trained trajectory model to evaluate.
-        validation_loader: Batches of standardized histories and targets.
-        loss_function: Loss function used during training.
-        device: Device on which to run each batch.
-        validation_size: Total number of examples in the validation dataset.
-
-    Returns:
-        Mean loss per validation example.
-
-    Raises:
-        ZeroDivisionError: If ``validation_size`` is zero.
-    """
-    model.eval()  # Set the model to evaluation mode, which affects layers like dropout and batch normalization.
-    validation_loss = 0.0
-    with torch.no_grad():  # Disable gradient computation for efficiency since we are only evaluating the model.
-        for histories, targets in validation_loader:
-            # Move the input data and targets to the specified device (CPU or GPU) for computation.
-            histories, targets = histories.to(device), targets.to(device)
-            # Compute the loss for the current batch and accumulate it, weighted by the number of examples in the batch.
-            validation_loss += loss_function(model(histories), targets).item() * len(
-                histories
+            predicted_positions = unscale_values(
+                predictions.cpu().numpy(), position_mean, position_scale
             )
+            displacement.update(predicted_positions, raw_targets.numpy())
+            forecast_count += batch_count
 
-    # Return the average loss per validation example by dividing the total accumulated loss by the total number of validation examples.
-    return validation_loss / validation_size
+    if forecast_count != len(dataset):
+        raise ValueError("Evaluation loader did not produce all expected windows.")
+    metrics = displacement.result()
+    return EvaluationResult(forecast_count, total_loss / forecast_count, metrics)
 
 
 def calculate_displacement_errors(
@@ -266,22 +214,22 @@ class _DisplacementAccumulator:
         self.forecast_count += len(predicted)
         self.position_count += east.size
 
-    def result(self) -> tuple[int, ForecastMetrics]:
+    def result(self) -> ForecastMetrics:
         """Calculate metrics from the accumulated forecast errors.
 
         Returns:
-            The number of forecasts and their displacement metrics in meters.
+            Displacement metrics in meters.
 
         Raises:
             ValueError: If no forecasts have been accumulated.
         """
         if self.forecast_count == 0:
             raise ValueError(
-                "No validation examples are available for displacement metrics."
+                "No evaluation windows are available for displacement metrics."
             )
         horizontal = float(np.sqrt(self.horizontal_squared / self.position_count))
         vertical = float(np.sqrt(self.vertical_squared / self.position_count))
-        return self.forecast_count, ForecastMetrics(
+        return ForecastMetrics(
             mean_horizontal_rmse_m=horizontal,
             mean_vertical_rmse_m=vertical,
             mean_east_rmse_m=float(np.sqrt(self.east_squared / self.position_count)),
@@ -300,64 +248,3 @@ class _DisplacementAccumulator:
             ),
             selection_score_m=(horizontal + vertical) / 2,
         )
-
-
-def validate_displacement(
-    model: nn.Module,
-    validation_set: PositionWindows,
-    position_scaler: StandardScaler,
-    device: torch.device,
-    position_columns: list[str],
-    batch_size: int,
-) -> tuple[int, ForecastMetrics]:
-    """Measure average and final forecast displacement errors in meters.
-
-    Only complete, continuous runs are evaluated. Forecast starts are spaced
-    by the dataset's horizon, producing non-overlapping target windows. Each
-    forecast contains samples at the configured interval through that horizon.
-    Position columns must be ordered as latitude, longitude, and altitude
-    because those coordinates are converted separately.
-
-    Args:
-        model: Trained model that predicts standardized positions.
-        validation_set: Window dataset providing standardized histories and
-            raw-coordinate targets for validation.
-        position_scaler: Scaler used to transform predicted positions.
-        device: Device on which to execute model inference.
-        position_columns: Output position columns in latitude/longitude/
-            altitude order.
-        batch_size: Maximum number of forecast windows evaluated together.
-
-    Returns:
-        A pair containing the number of forecasts and their typed metrics.
-        The metrics include mean and final-step east, north, horizontal, and
-        vertical RMSE values, plus ``selection_score_m`` (the mean of mean
-        horizontal and vertical RMSE).
-
-    Raises:
-        ValueError: If the batch size is not positive or no forecasts are
-            available for displacement metrics.
-    """
-    displacement = _DisplacementAccumulator()
-
-    model.eval()  # Set the model to evaluation mode
-    with torch.no_grad():  # Disable gradient computation for efficiency since we are only evaluating the model.
-
-        for (
-            scaled_histories,
-            actual_positions,
-        ) in validation_set.iter_validation_batches(batch_size):
-            batch_count = len(scaled_histories)
-            history = torch.tensor(scaled_histories, dtype=torch.float32, device=device)
-            scaled_predictions_array = model(history).cpu().numpy()
-            predicted_positions = position_scaler.inverse_transform(
-                scaled_predictions_array.reshape(-1, len(position_columns))
-            ).reshape(
-                batch_count,
-                validation_set.forecast_steps,
-                len(position_columns),
-            )
-
-            displacement.update(predicted_positions, actual_positions)
-
-    return displacement.result()

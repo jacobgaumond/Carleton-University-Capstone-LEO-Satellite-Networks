@@ -21,6 +21,7 @@ if __package__:
     from .util.data_loader import TrainingData, create_data_loaders
     from .util.device import get_device
     from .util.model import TrajectoryLSTM
+    from .util.scaling import scaler_parameters
     from .util.training_config import DEFAULT_CONFIG_PATH, TrainingConfig
     from .util.save_training_results import (
         EpochTrainingResult,
@@ -36,6 +37,7 @@ else:
     from util.data_loader import TrainingData, create_data_loaders
     from util.device import get_device
     from util.model import TrajectoryLSTM
+    from util.scaling import scaler_parameters
     from util.training_config import DEFAULT_CONFIG_PATH, TrainingConfig
     from util.save_training_results import (
         EpochTrainingResult,
@@ -54,7 +56,6 @@ def train_one_epoch(
     loss_function: nn.Module,
     optimizer: torch.optim.Optimizer,
     device: torch.device,
-    config: TrainingConfig,
     epoch: int,
 ) -> EpochTrainingResult:
     """Train one epoch and evaluate loss and displacement on validation data.
@@ -65,24 +66,23 @@ def train_one_epoch(
         loss_function: Loss computed on standardized positions.
         optimizer: Optimizer used for each training batch.
         device: Device on which to run training and validation.
-        config: Training configuration, including ordered position columns.
         epoch: One-based epoch number to include in the result.
 
     Returns:
         Training loss and validation loss and displacement metrics for the epoch.
 
     Raises:
-        ValueError: If the training loader yields no examples or validation
+        ValueError: If the training loader yields no windows or validation
             cannot evaluate the supplied loader and dataset.
     """
     model.train()
     total_loss = 0.0
-    example_count = 0
+    window_count = 0
     total_batches = len(prepared_data.training_loader)
     progress_width = 30
     start = time()
 
-    for batch_index, (histories, targets) in enumerate(
+    for batch_index, (histories, targets, _) in enumerate(
         prepared_data.training_loader, start=1
     ):
         histories, targets = histories.to(device), targets.to(device)
@@ -92,17 +92,17 @@ def train_one_epoch(
         loss.backward()
         optimizer.step()
 
-        # Weight batch means by their example counts for an epoch-wide mean.
+        # Weight batch means by their window counts for an epoch-wide mean.
         batch_size = len(histories)
         total_loss += loss.item() * batch_size
-        example_count += batch_size
+        window_count += batch_size
 
         if batch_index % 1000 == 0:  # Print progress every 1000 batches
             completed_width = int(progress_width * batch_index / total_batches)
             progress_bar = "=" * completed_width + " " * (
                 progress_width - completed_width
             )
-            current_loss = total_loss / example_count
+            current_loss = total_loss / window_count
             progress_per_s = batch_index / (time() - start)
             eta_s = (
                 (total_batches - batch_index) / progress_per_s
@@ -118,11 +118,11 @@ def train_one_epoch(
                 flush=True,
             )
 
-    if example_count == 0:
-        raise ValueError("Training loader produced no examples for this epoch.")
+    if window_count == 0:
+        raise ValueError("Training loader produced no windows for this epoch.")
 
     print()
-    training_loss = total_loss / example_count
+    training_loss = total_loss / window_count
 
     validation = evaluate_forecasts(
         model,
@@ -131,7 +131,6 @@ def train_one_epoch(
         loss_function,
         device,
         prepared_data.position_scaler,
-        config.position_columns,
     )
     return EpochTrainingResult(
         epoch=epoch,
@@ -224,7 +223,6 @@ def train_epochs(
             loss_function,
             optimizer,
             device,
-            config,
             epoch + 1,
         )
         epoch_history.append(epoch_result)
@@ -258,7 +256,6 @@ def evaluate_heldout(
     prepared_data: TrainingData,
     loss_function: nn.Module,
     device: torch.device,
-    config: TrainingConfig,
 ) -> EvaluationResult | None:
     """Evaluate the selected model on the optional held-out dataset.
 
@@ -267,7 +264,6 @@ def evaluate_heldout(
         prepared_data: Prepared data containing the optional held-out split.
         loss_function: Loss computed on standardized positions.
         device: Device on which to run inference.
-        config: Training configuration containing the position columns.
 
     Returns:
         Held-out loss and displacement results, or ``None`` if no held-out
@@ -289,7 +285,6 @@ def evaluate_heldout(
         loss_function,
         device,
         prepared_data.position_scaler,
-        config.position_columns,
     )
     print(
         f"Held-out test: standardized {type(loss_function).__name__}="
@@ -330,7 +325,6 @@ def save_run_results(
     run_completed_at = datetime.now(timezone.utc)
     results = TrainingResults(
         config=config,
-        heldout_examples=heldout_result.examples if heldout_result else None,
         heldout_forecast_count=(
             heldout_result.forecast_count if heldout_result else None
         ),
@@ -357,8 +351,8 @@ def save_run_results(
         validation_flight_paths=int(
             prepared_data.validation_data["flight_path_id"].nunique()
         ),
-        training_examples=len(prepared_data.training_set),
-        validation_examples=len(prepared_data.validation_set),
+        training_windows=len(prepared_data.training_set),
+        validation_forecast_count=len(prepared_data.validation_set),
         best_epoch=best_epoch,
         epoch_history=tuple(epoch_history),
     )
@@ -387,13 +381,8 @@ def train(config: TrainingConfig) -> None:
     prepared_data = create_data_loaders(config)
     feature_scaler = prepared_data.feature_scaler
     position_scaler = prepared_data.position_scaler
-    if (
-        feature_scaler.mean_ is None
-        or feature_scaler.scale_ is None
-        or position_scaler.mean_ is None
-        or position_scaler.scale_ is None
-    ):
-        raise RuntimeError("Training scalers are not fitted.")
+    scaler_parameters(feature_scaler)
+    scaler_parameters(position_scaler)
 
     device = get_device()
     model = TrajectoryLSTM(
@@ -428,9 +417,7 @@ def train(config: TrainingConfig) -> None:
         best_epoch,
         config,
     )
-    heldout_result = evaluate_heldout(
-        model, prepared_data, loss_function, device, config
-    )
+    heldout_result = evaluate_heldout(model, prepared_data, loss_function, device)
     save_run_results(
         config,
         prepared_data,

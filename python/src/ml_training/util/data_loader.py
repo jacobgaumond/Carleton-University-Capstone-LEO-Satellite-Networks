@@ -6,7 +6,6 @@ history or forecast never crosses a flight boundary or a timestamp gap.
 """
 
 from bisect import bisect_right
-from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,10 +16,11 @@ from sklearn.preprocessing import StandardScaler
 import torch
 from torch.utils.data import DataLoader, Dataset
 
+from .scaling import fit_scaler, scale_values, scaler_parameters
 from .training_config import TrainingConfig
 
 
-class PositionWindows(Dataset[tuple[torch.Tensor, torch.Tensor]]):
+class PositionWindows(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]):
     """Make feature-history to position-forecast examples from continuous runs.
 
     Flight paths should be split into training and validation sets before
@@ -28,6 +28,8 @@ class PositionWindows(Dataset[tuple[torch.Tensor, torch.Tensor]]):
     Each input contains ``history_seconds`` rows of features. Targets sample
     the future at ``forecast_interval_seconds`` intervals through the
     ``forecast_horizon_seconds`` endpoint.
+    When overlap is disabled, forecast targets are disjoint; input histories
+    may still overlap.
 
     Attributes:
         segments: Dictionaries containing scaled feature and position runs
@@ -38,6 +40,7 @@ class PositionWindows(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         forecast_horizon_seconds: Total future duration represented by targets.
         forecast_interval_seconds: Seconds between output target positions.
         forecast_steps: Number of target positions in each forecast.
+        allow_overlap: Whether consecutive forecast targets may overlap.
     """
 
     def __init__(
@@ -46,6 +49,7 @@ class PositionWindows(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         feature_scaler: StandardScaler,
         position_scaler: StandardScaler,
         config: TrainingConfig,
+        allow_overlap: bool,
     ) -> None:
         """Create windows from the supplied path data.
 
@@ -55,6 +59,7 @@ class PositionWindows(Dataset[tuple[torch.Tensor, torch.Tensor]]):
             feature_scaler: Fitted scaler for model input features.
             position_scaler: Fitted scaler for predicted output positions.
             config: Validated feature and position columns and window timing.
+            allow_overlap: If false, advance by the full forecast horizon.
 
         Raises:
             ValueError: If forecast timing is invalid or no uninterrupted run
@@ -75,6 +80,10 @@ class PositionWindows(Dataset[tuple[torch.Tensor, torch.Tensor]]):
             forecast_horizon_seconds,
             forecast_interval_seconds,
         )
+        self.allow_overlap = allow_overlap
+        self.window_stride = 1 if allow_overlap else forecast_horizon_seconds
+        feature_mean, feature_scale = scaler_parameters(feature_scaler)
+        position_mean, position_scale = scaler_parameters(position_scaler)
         # Each segment is a continuous run; a flight path or timestamp gap
         # always starts a separate run.
         self.segments: list[dict[str, np.ndarray]] = []
@@ -94,18 +103,16 @@ class PositionWindows(Dataset[tuple[torch.Tensor, torch.Tensor]]):
                 np.split(features, breaks),
                 np.split(positions, breaks),
             ):
-                # The +1 counts the window whose last target is the run's last row.
-                count = (
+                valid_starts = (
                     len(feature_run) - history_seconds - forecast_horizon_seconds + 1
                 )
-                if count <= 0:
+                if valid_starts <= 0:
                     continue
+                count = (valid_starts - 1) // self.window_stride + 1
                 # Apply training-only scalers consistently to both data splits.
-                scaled_features = feature_scaler.transform(feature_run).astype(
-                    np.float32
-                )
-                scaled_positions = position_scaler.transform(position_run).astype(
-                    np.float32
+                scaled_features = scale_values(feature_run, feature_mean, feature_scale)
+                scaled_positions = scale_values(
+                    position_run, position_mean, position_scale
                 )
                 # Keep raw targets as well: distance metrics need geographic
                 # coordinates, while model loss uses standardized positions.
@@ -136,108 +143,41 @@ class PositionWindows(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         """Return the number of valid history-to-forecast windows."""
         return self.cumulative_window_counts[-1]
 
-    def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return one scaled feature history and its following position target.
+    def __getitem__(
+        self, index: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return a scaled history, scaled target, and original position target.
 
         Args:
             index: Global window index in this dataset.
 
         Returns:
-            A pair of tensors shaped ``[history_seconds, input_features]`` and
-            ``[forecast_steps, output_positions]``.
+            The history is shaped ``[history_seconds, input_features]``; both
+            targets are shaped ``[forecast_steps, output_positions]``.
         """
-        # Find which continuous run contains this sliding-window index.
+        if index < 0 or index >= len(self):
+            raise IndexError("Position window index out of range.")
+        # Find which continuous run contains this window index.
         segment_index = bisect_right(self.cumulative_window_counts, index)
         # Convert the global index to an offset local to that run.
         previous_count = (
             self.cumulative_window_counts[segment_index - 1] if segment_index > 0 else 0
         )
-        start = index - previous_count
+        start = (index - previous_count) * self.window_stride
         segment = self.segments[segment_index]
         scaled_features = segment["scaled_features"]
         scaled_positions = segment["scaled_positions"]
-        # Return observed features and the following ground-truth positions.
+        # Split the run's 2-D arrays into a history of feature rows and future
+        # position rows. The DataLoader stacks these windows into batches.
         history = scaled_features[start : start + self.history_seconds]
         future_start = start + self.history_seconds
         future = scaled_positions[future_start + self.forecast_offsets]
-        return torch.from_numpy(history), torch.from_numpy(future)
-
-    def iter_validation_targets(self) -> Iterator[tuple[int, np.ndarray]]:
-        """Yield indices and raw targets for non-overlapping forecasts.
-
-        Forecast starts are spaced by the horizon within each continuous run.
-        Indices refer to the full sliding-window dataset.
-
-        Yields:
-            A global window index and unscaled position targets shaped
-            ``[forecast_steps, output_positions]``.
-        """
-        segment_start = 0
-        for segment, segment_end in zip(self.segments, self.cumulative_window_counts):
-            for start in range(
-                0, segment_end - segment_start, self.forecast_horizon_seconds
-            ):
-                targets = segment["raw_positions"][
-                    start + self.history_seconds + self.forecast_offsets
-                ]
-                yield segment_start + start, targets
-            segment_start = segment_end
-
-    def iter_validation_batches(
-        self,
-        batch_size: int,
-    ) -> Iterator[tuple[np.ndarray, np.ndarray]]:
-        """Yield model-ready histories and raw targets for non-overlapping forecasts.
-
-        Training windows overlap at every possible start. Validation metric
-        windows instead start one forecast horizon apart so their targets do
-        not overlap.
-
-        Args:
-            batch_size: Maximum number of forecast windows per yielded batch.
-
-        Yields:
-            Standardized feature histories shaped
-            ``[batch, history, input_features]`` and matching unscaled position
-            targets shaped ``[batch, forecast_steps, output_positions]``.
-
-        Raises:
-            ValueError: If ``batch_size`` is not positive.
-        """
-        if batch_size <= 0:
-            raise ValueError("Validation batch size must be positive.")
-
-        # Each forecast sample needs a complete input history and target.
-        required_rows = self.history_seconds + self.forecast_horizon_seconds
-        for segment in self.segments:
-            scaled_features = segment["scaled_features"]
-            raw_positions = segment["raw_positions"]
-            # This is inclusive: its history and forecast end exactly at the
-            # run's final observation.
-            last_start = len(raw_positions) - required_rows
-            # Advancing by a forecast horizon keeps target intervals disjoint.
-            starts = range(0, last_start + 1, self.forecast_horizon_seconds)
-            # Split the available forecast starts into memory-bounded batches.
-            for batch_start in range(0, len(starts), batch_size):
-                batch_starts = starts[batch_start : batch_start + batch_size]
-                # Inputs are already standardized for the model.
-                histories = np.stack(
-                    [
-                        scaled_features[start : start + self.history_seconds]
-                        for start in batch_starts
-                    ]
-                )
-                # Keep actual targets unscaled so displacement metrics use
-                # latitude/longitude degrees and altitude meters.
-                actual_positions = np.stack(
-                    [
-                        raw_positions[
-                            start + self.history_seconds + self.forecast_offsets
-                        ]
-                        for start in batch_starts
-                    ]
-                )
-                yield histories, actual_positions
+        raw_future = segment["raw_positions"][future_start + self.forecast_offsets]
+        return (
+            torch.from_numpy(history),
+            torch.from_numpy(future),
+            torch.from_numpy(raw_future),
+        )
 
 
 @dataclass(frozen=True)
@@ -355,7 +295,8 @@ def create_data_loaders(config: TrainingConfig) -> TrainingData:
 
     Separate feature and position scalers are fitted only on training paths
     and then used for validation and held-out data. Training batches are
-    shuffled; validation and held-out batches retain their dataset order.
+    shuffled and can overlap; validation and held-out forecast targets do not
+    overlap and their batches retain dataset order.
 
     Args:
         config: Validated paths, column names, window settings, batch size,
@@ -378,10 +319,10 @@ def create_data_loaders(config: TrainingConfig) -> TrainingData:
     )
     # Fit only on training paths so validation and test data cannot leak into
     # the normalization statistics.
-    feature_scaler = StandardScaler().fit(
+    feature_scaler = fit_scaler(
         training_data[config.feature_columns].to_numpy(dtype=np.float32)
     )
-    position_scaler = StandardScaler().fit(
+    position_scaler = fit_scaler(
         training_data[config.position_columns].to_numpy(dtype=np.float32)
     )
     training_set = PositionWindows(
@@ -389,12 +330,14 @@ def create_data_loaders(config: TrainingConfig) -> TrainingData:
         feature_scaler,
         position_scaler,
         config,
+        allow_overlap=True,
     )
     validation_set = PositionWindows(
         validation_data,
         feature_scaler,
         position_scaler,
         config,
+        allow_overlap=False,
     )
     heldout_data = None
     heldout_set = None
@@ -409,6 +352,7 @@ def create_data_loaders(config: TrainingConfig) -> TrainingData:
             feature_scaler,
             position_scaler,
             config,
+            allow_overlap=False,
         )
         heldout_loader = DataLoader(heldout_set, batch_size=config.batch_size)
 

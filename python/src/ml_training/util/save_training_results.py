@@ -33,7 +33,11 @@ def _round_float_values(value: object) -> object:
 
 @dataclass(frozen=True)
 class EpochTrainingResult:
-    """Losses and actual-distance metrics collected for one epoch."""
+    """Losses and actual-distance metrics collected for one epoch.
+
+    ``validation_forecast_count`` counts forecasts used for both validation loss and
+    displacement metrics.
+    """
 
     epoch: int
     training_loss_standardized: float
@@ -49,11 +53,11 @@ class TrainingResults:
     ``config`` contains the validated settings used for the run, including
     defaults. ``best_epoch`` contains the complete per-epoch losses and
     displacement metrics for the selected epoch. ``report_created_at_utc``
-    is populated in the JSON report when it is saved.
+    is populated in the JSON report when it is saved. Window counts represent
+    history-to-forecast pairs; validation and held-out targets do not overlap.
     """
 
     config: TrainingConfig
-    heldout_examples: int | None
     heldout_forecast_count: int | None
     heldout_loss_standardized: float | None
     heldout_displacement_metrics: ForecastMetrics | None
@@ -70,8 +74,8 @@ class TrainingResults:
     forecast_mode: str
     training_flight_paths: int
     validation_flight_paths: int
-    training_examples: int
-    validation_examples: int
+    training_windows: int
+    validation_forecast_count: int
     best_epoch: EpochTrainingResult
     epoch_history: tuple[EpochTrainingResult, ...]
     report_created_at_utc: str | None = field(default=None, init=False)
