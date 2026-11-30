@@ -128,7 +128,7 @@ def createTrainValTestDataLoaders(flight_paths: list[torch.Tensor],
         datasets["val"]     = AdsBDataset(flight_paths[num_train_paths : num_train_paths + num_val_paths]   , ds_window_size)
         datasets["test"]    = AdsBDataset(flight_paths[num_train_paths + num_val_paths :]                   , ds_window_size)
 
-    for key, ds in datasets.items:
+    for key, ds in datasets.items():
         if len(ds) < 1:
             raise ValueError(f"createTrainValTestDataLoaders: The {key} dataset has no sliding windows; increase the number of valid paths in flight_paths or adjust the percentages in train_val_test_split")
 
