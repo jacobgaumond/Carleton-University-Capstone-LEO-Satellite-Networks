@@ -64,6 +64,7 @@ def save_best_model(
             "position_columns": config.position_columns,
             "history_seconds": config.history_seconds,
             "hidden_size": config.hidden_size,
+            "num_layers": config.num_layers,
             "best_epoch": best_epoch.epoch,
             "best_validation_score_m": (
                 best_epoch.displacement_metrics.selection_score_m
@@ -106,9 +107,10 @@ def load_model(
             requested mode or required scaling values are missing.
 
     Notes:
-        New checkpoints include ``history_seconds`` and ``hidden_size`` in
-        addition to feature, position, and forecast metadata. Older checkpoints
-        without these fields remain compatible.
+        New checkpoints include ``history_seconds``, ``hidden_size``, and
+        ``num_layers`` alongside feature, position, and forecast metadata.
+        Older checkpoints without these fields remain compatible; their LSTM
+        has one layer.
     """
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     if checkpoint.get("forecast_mode") != forecast_mode:

@@ -63,6 +63,7 @@ class TrainingConfig(BaseModel):
     forecast_horizon_seconds: int = Field(default=120, gt=0, strict=True)
     forecast_interval_seconds: int = Field(default=1, gt=0, strict=True)
     hidden_size: int = Field(default=32, gt=0, strict=True)
+    num_layers: int = Field(default=1, gt=0, strict=True)
     batch_size: int = Field(default=32, gt=0, strict=True)
     epochs: int = Field(default=5, gt=0, strict=True)
     learning_rate: float = Field(default=0.001, gt=0, strict=True, allow_inf_nan=False)
@@ -156,25 +157,49 @@ class TrainingConfig(BaseModel):
         )
 
     @classmethod
-    def from_yaml(cls, path: Path) -> Self:
-        """Load optional overrides from a YAML configuration file.
+    def from_yaml(cls, path: Path) -> Self | list[Self]:
+        """Load one configuration or a list of configurations from YAML.
 
         Args:
             path: Absolute file path or path relative to the project root.
 
         Returns:
-            A validated configuration with defaults for omitted fields.
+            A validated configuration or list of configurations. Each uses
+            defaults for its omitted fields.
 
         Raises:
             OSError: If the configuration file cannot be read.
             yaml.YAMLError: If the file contains invalid YAML.
-            ValueError: If the document is not a string-keyed mapping or its
-                configuration values fail validation.
+            ValueError: If the document is not a mapping or non-empty list of
+                mappings, any configuration values fail validation, or multiple
+                configurations use the same checkpoint output path.
         """
         with project_path(path).open(encoding="utf-8") as config_file:
             values = yaml.safe_load(config_file)
+        if isinstance(values, list):
+            if not values:
+                raise ValueError("The training configuration list must not be empty.")
+            if not all(
+                isinstance(item, dict) and all(isinstance(k, str) for k in item)
+                for item in values
+            ):
+                raise ValueError(
+                    "Each training configuration must be a mapping with string keys."
+                )
+            configs = [cls.model_validate(item) for item in values]
+            paths: dict[Path, int] = {}
+            for index, config in enumerate(configs, start=1):
+                if config.output_path in paths:
+                    raise ValueError(
+                        f"Training configurations {paths[config.output_path]} and "
+                        f"{index} use the same output_path: {config.output_path}. "
+                        "Each configuration must have a unique output_path."
+                    )
+                paths[config.output_path] = index
+            return configs
         if not isinstance(values, dict) or not all(isinstance(k, str) for k in values):
             raise ValueError(
-                "The training YAML config must be a mapping with string keys."
+                "The training YAML config must be a mapping or a list of mappings "
+                "with string keys."
             )
         return cls.model_validate(values)

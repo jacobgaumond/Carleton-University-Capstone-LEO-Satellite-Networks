@@ -391,6 +391,7 @@ def train(config: TrainingConfig) -> None:
         config.forecast_horizon_seconds,
         config.forecast_interval_seconds,
         config.hidden_size,
+        config.num_layers,
     ).to(device)
     loss_functions: dict[str, type[nn.Module]] = {
         "L1Loss": nn.L1Loss,
@@ -432,7 +433,7 @@ def train(config: TrainingConfig) -> None:
 
 
 def main() -> None:
-    """Load CLI configuration and start training.
+    """Load CLI configuration and start one or more training runs.
 
     Without ``--config``, load ``config/train_lstm.yaml`` from the project root.
     If that file is missing, print a warning and use the built-in settings.
@@ -440,7 +441,7 @@ def main() -> None:
 
     Raises:
         SystemExit: If argument parsing fails or help is requested.
-        ValueError: If the YAML mapping or configuration values are invalid.
+        ValueError: If the YAML configurations or their values are invalid.
         OSError: If an input, configuration, checkpoint, or report is inaccessible.
     """
     parser = argparse.ArgumentParser(description=__doc__)
@@ -462,7 +463,12 @@ def main() -> None:
             raise
         print("Using built-in training defaults.", file=sys.stderr)
         config = TrainingConfig()
-    train(config)
+    if isinstance(config, list):
+        for index, run_config in enumerate(config, start=1):
+            print(f"Starting training run {index}/{len(config)}")
+            train(run_config)
+    else:
+        train(config)
 
 
 if __name__ == "__main__":

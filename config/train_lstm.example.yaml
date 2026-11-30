@@ -1,27 +1,15 @@
-# Copy this file to train_lstm.yaml in this directory to use it by default.
-# Run from the repository root: python python\src\ml_training\train_lstm.py
-# Alternatively, select a file with --config config\train_lstm.example.yaml.
+# Copy this file to train_lstm.yaml or select it with --config.
+# Include only settings that differ from TrainingConfig's defaults.
 # Paths are relative to the project root.
 # Set heldout_path to null to skip held-out evaluation.
-# This example's input differs from the built-in default input.
 input_path: "out/ml/data/processed/adsb_trajectory_data_cleaned.csv"
-output_path: "out/ml/models/aircraft_lstm.pt"
-heldout_path: "out/ml/data/processed/held_out_adsb_trajectory_data_cleaned.csv"
-feature_columns: [lat, lon, geoaltitude, velocity, heading]
-# Displacement metrics require these position columns in this order.
-position_columns: [lat, lon, geoaltitude]
-# The built-in timing defaults use 120 one-second history rows and forecast
-# 120 seconds ahead, with a predicted position every second.
-history_seconds: 120
-forecast_horizon_seconds: 120
-forecast_interval_seconds: 1
-hidden_size: 32
-batch_size: 32
-epochs: 5
-learning_rate: 0.001
-validation_fraction: 0.2
-random_seed: 42
-# Optimizer: Adam, AdamW, SGD. Loss: L1Loss, MSELoss, SmoothL1Loss.
-optimizer: Adam
-loss_function: L1Loss
-# The device is selected automatically.
+
+# For multiple runs, use a list instead of the mapping above, for example:
+# - hidden_size: 32
+#   num_layers: 1
+# - hidden_size: 64
+#   num_layers: 2
+#   output_path: "out/ml/models/aircraft_lstm_two_layers.pt"
+#
+# Every list entry starts from the built-in defaults independently.
+# Each run must use a unique output_path; at most one can use the default.

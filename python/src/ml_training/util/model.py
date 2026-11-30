@@ -27,6 +27,7 @@ class TrajectoryLSTM(nn.Module):
         forecast_horizon_seconds: int,
         forecast_interval_seconds: int,
         hidden_size: int,
+        num_layers: int = 1,
     ) -> None:
         """Initialize the model architecture.
 
@@ -36,6 +37,7 @@ class TrajectoryLSTM(nn.Module):
             forecast_horizon_seconds: Total future duration represented.
             forecast_interval_seconds: Seconds between predicted positions.
             hidden_size: Number of features in the LSTM's hidden state.
+            num_layers: Number of stacked LSTM layers.
 
         Raises:
             ValueError: If the forecast durations are not positive or the
@@ -58,6 +60,7 @@ class TrajectoryLSTM(nn.Module):
         self.lstm = nn.LSTM(
             input_size=len(feature_columns),
             hidden_size=hidden_size,
+            num_layers=num_layers,
             batch_first=True,
         )
         self.output = nn.Linear(
