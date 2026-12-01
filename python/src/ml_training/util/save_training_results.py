@@ -1,7 +1,7 @@
 """Represent and save training-run results as timestamped JSON."""
 
 from dataclasses import asdict, dataclass, field, fields
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 
@@ -11,6 +11,7 @@ from .validation import ForecastMetrics
 OUTPUT_DIRECTORY = (
     Path(__file__).resolve().parents[4] / "out" / "ml" / "training_results"
 )
+EST = timezone(timedelta(hours=-5), "EST")
 
 
 def _round_float_values(value: object) -> object:
@@ -52,7 +53,7 @@ class TrainingResults:
 
     ``config`` contains the validated settings used for the run, including
     defaults. ``best_epoch`` contains the complete per-epoch losses and
-    displacement metrics for the selected epoch. ``report_created_at_utc``
+    displacement metrics for the selected epoch. ``report_created_at_est``
     is populated in the JSON report when it is saved. Window counts represent
     history-to-forecast pairs; validation and held-out targets do not overlap.
     """
@@ -61,8 +62,8 @@ class TrainingResults:
     heldout_forecast_count: int | None
     heldout_loss_standardized: float | None
     heldout_displacement_metrics: ForecastMetrics | None
-    started_at_utc: str
-    completed_at_utc: str
+    started_at_est: str
+    completed_at_est: str
     duration_seconds: float
     python_version: str
     pytorch_version: str
@@ -78,16 +79,16 @@ class TrainingResults:
     validation_forecast_count: int
     best_epoch: EpochTrainingResult
     epoch_history: tuple[EpochTrainingResult, ...]
-    report_created_at_utc: str | None = field(default=None, init=False)
+    report_created_at_est: str | None = field(default=None, init=False)
 
 
 def save_training_results(results: TrainingResults) -> Path:
-    """Write all run results to ``training_results_<UTC timestamp>.json``.
+    """Write results to ``training_results_<checkpoint>_<EST timestamp>.json``.
 
-    The timestamped filename keeps reports from multiple runs instead of
-    overwriting earlier results. JSON fields follow the declaration order of
-    ``TrainingResults`` and its nested result dataclasses. Configuration paths
-    are serialized as resolved paths, and configuration floats are not rounded.
+    The filename timestamp uses EST (UTC-5) and is truncated to the second.
+    JSON fields follow the declaration order of ``TrainingResults`` and its
+    nested dataclasses. Configuration paths are serialized as resolved paths,
+    and configuration floats are not rounded.
 
     Args:
         results: Typed configuration, environment, best-epoch results, and
@@ -99,10 +100,10 @@ def save_training_results(results: TrainingResults) -> Path:
     Raises:
         OSError: If the report cannot be created or written.
     """
-    saved_at = datetime.now(timezone.utc)
-    timestamp = saved_at.strftime("%Y%m%d_%H%M%S_%fZ")
-    results_path = OUTPUT_DIRECTORY / f"training_results_{timestamp}.json"
-    results_path.parent.mkdir(parents=True, exist_ok=True)
+    saved_at = datetime.now(EST)
+    timestamp = saved_at.strftime("%Y-%m-%d_%H-%M-%S_EST")
+    filename = f"training_results_{results.config.output_path.stem}_{timestamp}"
+    OUTPUT_DIRECTORY.mkdir(parents=True, exist_ok=True)
 
     report_data: dict[str, object] = {
         key: (
@@ -112,8 +113,9 @@ def save_training_results(results: TrainingResults) -> Path:
         )
         for key, value in asdict(results).items()
     }
-    report_data["report_created_at_utc"] = saved_at.isoformat()
+    report_data["report_created_at_est"] = saved_at.isoformat()
     ordered_report = {item.name: report_data[item.name] for item in fields(results)}
+    results_path = OUTPUT_DIRECTORY / f"{filename}.json"
     with results_path.open("w", encoding="utf-8") as results_file:
         json.dump(ordered_report, results_file, indent=2)
         results_file.write("\n")

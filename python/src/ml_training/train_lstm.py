@@ -6,7 +6,7 @@ the history, forecast horizon, and prediction interval.
 """
 
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 import platform
 import sys
@@ -24,6 +24,7 @@ if __package__:
     from .util.scaling import scaler_parameters
     from .util.training_config import DEFAULT_CONFIG_PATH, TrainingConfig
     from .util.save_training_results import (
+        EST,
         EpochTrainingResult,
         TrainingResults,
         save_training_results,
@@ -40,6 +41,7 @@ else:
     from util.scaling import scaler_parameters
     from util.training_config import DEFAULT_CONFIG_PATH, TrainingConfig
     from util.save_training_results import (
+        EST,
         EpochTrainingResult,
         TrainingResults,
         save_training_results,
@@ -313,7 +315,7 @@ def save_run_results(
         prepared_data: Prepared datasets and source flight paths.
         model: Trained model, restored to the selected epoch.
         device: Device on which training ran.
-        run_started_at: UTC wall-clock time when the run started.
+        run_started_at: EST wall-clock time when the run started.
         run_started: ``perf_counter`` value captured when the run started.
         best_epoch: Validation-selected epoch and its metrics.
         epoch_history: Results in training order for every completed epoch.
@@ -322,7 +324,7 @@ def save_run_results(
     Raises:
         OSError: If the JSON report cannot be created or written.
     """
-    run_completed_at = datetime.now(timezone.utc)
+    run_completed_at = datetime.now(EST)
     results = TrainingResults(
         config=config,
         heldout_forecast_count=(
@@ -332,8 +334,8 @@ def save_run_results(
         heldout_displacement_metrics=(
             heldout_result.displacement_metrics if heldout_result else None
         ),
-        started_at_utc=run_started_at.isoformat(),
-        completed_at_utc=run_completed_at.isoformat(),
+        started_at_est=run_started_at.astimezone(EST).isoformat(),
+        completed_at_est=run_completed_at.isoformat(),
         duration_seconds=perf_counter() - run_started,
         python_version=platform.python_version(),
         pytorch_version=str(torch.__version__),
@@ -375,7 +377,7 @@ def train(config: TrainingConfig) -> None:
         RuntimeError: If scaler statistics or a best checkpoint are unavailable.
         OSError: If an input, checkpoint, or report cannot be accessed.
     """
-    run_started_at = datetime.now(timezone.utc)
+    run_started_at = datetime.now(EST)
     run_started = perf_counter()
     torch.manual_seed(config.random_seed)
     prepared_data = create_data_loaders(config)
@@ -430,6 +432,8 @@ def train(config: TrainingConfig) -> None:
         epoch_history,
         heldout_result,
     )
+    # Separate output for clarity between training runs
+    print("\n\n")
 
 
 def main() -> None:
@@ -464,8 +468,9 @@ def main() -> None:
         print("Using built-in training defaults.", file=sys.stderr)
         config = TrainingConfig()
     if isinstance(config, list):
+        print(f"found {len(config)} training runs\n")
         for index, run_config in enumerate(config, start=1):
-            print(f"Starting training run {index}/{len(config)}")
+            print(f"Starting training run {index}/{len(config)}\n")
             train(run_config)
     else:
         train(config)
