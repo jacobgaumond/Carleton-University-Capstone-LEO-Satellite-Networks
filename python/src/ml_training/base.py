@@ -7,8 +7,8 @@ DEFAULT_INPUT_PARENT_PATH   = ROOT_DIR_PATH / "out" / "ml/data/processed"
 DEFAULT_INPUT_FILENAME      = "adsb_trajectory_data_cleaned.csv"
 
 # Note: If modifying NUMPY_FLOAT_DATA_TYPE, you should also modifying the Tensor `dtype` used the function `tensor_list_from_ads_b_df`
-NUMPY_FLOAT_DATA_TYPE = "float32" # The lat, lon, geoaltitude, velocity, and heading are typecasted from float64, as its unsupported for MPS Tensors; we can experiment with non-MPS and float64 later, if needed.
-FEATURE_COLS = ["lat", "lon", "geoaltitude", "velocity", "heading", "time_diff"]
+NUMPY_FLOAT_DATA_TYPE = "float32" # The lat, lon, geoaltitude, velocity, vertrate, and heading are typecasted from float64, as its unsupported for MPS Tensors; we can experiment with non-MPS and float64 later, if needed.
+FEATURE_COLS = ["lat", "lon", "geoaltitude", "velocity", "vertrate", "heading", "time_diff"]
 
 # Setup hardware device
 
@@ -70,7 +70,8 @@ def clean_ads_b_df(input_df: pd.DataFrame) -> pd.DataFrame:
     col_list.insert(3, col_list.pop(col_list.index("lon")))
     col_list.insert(4, col_list.pop(col_list.index("geoaltitude")))
     col_list.insert(5, col_list.pop(col_list.index("velocity")))
-    col_list.insert(6, col_list.pop(col_list.index("heading")))
+    col_list.insert(6, col_list.pop(col_list.index("vertrate")))
+    col_list.insert(7, col_list.pop(col_list.index("heading")))
 
     output_df = output_df[col_list]
 
@@ -80,6 +81,7 @@ def clean_ads_b_df(input_df: pd.DataFrame) -> pd.DataFrame:
     output_df["lon"] = output_df["lon"].astype(NUMPY_FLOAT_DATA_TYPE)
     output_df["geoaltitude"] = output_df["geoaltitude"].astype(NUMPY_FLOAT_DATA_TYPE)
     output_df["velocity"] = output_df["velocity"].astype(NUMPY_FLOAT_DATA_TYPE)
+    output_df["vertrate"] = output_df["vertrate"].astype(NUMPY_FLOAT_DATA_TYPE)
     output_df["heading"] = output_df["heading"].astype(NUMPY_FLOAT_DATA_TYPE)
 
     return output_df

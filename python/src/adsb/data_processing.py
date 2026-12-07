@@ -15,6 +15,8 @@ DEFAULT_INPUT = ROOT_DIR_PATH / "out" / "adsb/data/history/adsb_trajectory_data.
 DEFAULT_OUTPUT = ROOT_DIR_PATH / "out" / "ml/data/processed/adsb_trajectory_data_cleaned.csv"
 MAX_ALTITUDE_M = 30_000
 MAX_VELOCITY_MPS = 400
+MIN_VERTRATE_MPS = -75
+MAX_VERTRATE_MPS = 75
 MAX_DISPLACEMENT_ERROR_FRACTION = 0.25
 MAX_POSITION_ERROR_M = 50
 MAX_VELOCITY_CHANGE_MPS_PER_SECOND = 10
@@ -34,6 +36,7 @@ OUTPUT_COLUMNS = [
     "lon",
     "geoaltitude",
     "velocity",
+    "vertrate",
     "heading",
 ]
 
@@ -82,6 +85,10 @@ def _filter_out_of_range_values(data: pd.DataFrame) -> tuple[pd.DataFrame, int]:
         | (
             data["velocity"].notna()
             & ~data["velocity"].between(0, MAX_VELOCITY_MPS)
+        )
+        | (
+            data["vertrate"].notna()
+            & ~data["vertrate"].between(MIN_VERTRATE_MPS, MAX_VERTRATE_MPS)
         )
         | (
             data["heading"].notna()
