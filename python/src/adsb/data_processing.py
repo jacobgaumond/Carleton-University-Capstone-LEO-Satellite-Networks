@@ -34,6 +34,7 @@ OUTPUT_COLUMNS = [
     "lon",
     "geoaltitude",
     "velocity",
+    "vertrate",
     "heading",
 ]
 
